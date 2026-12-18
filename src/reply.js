@@ -29,8 +29,28 @@ function remember(phone, userText, replyText) {
   while (h.length > HISTORY_LIMIT) h.shift(); // pairs are removed together, so h always starts with a user turn
 }
 
+/**
+ * Makes the conversation valid for the Messages API: no empty content, starts with
+ * a user message, strictly alternates user/assistant, and ends with the new user message.
+ * Consecutive messages with the same role are merged into one.
+ */
+function buildMessages(history, userText) {
+  const out = [];
+  for (const { role, content } of [...history, { role: 'user', content: userText }]) {
+    if (role !== 'user' && role !== 'assistant') continue;
+    const text = typeof content === 'string' ? content.trim() : '';
+    if (!text) continue;
+    const prev = out.at(-1);
+    if (prev && prev.role === role) prev.content += `\n\n${text}`;
+    else out.push({ role, content: text });
+  }
+  while (out.length && out[0].role !== 'user') out.shift();
+  if (!out.length || out.at(-1).role !== 'user') throw new Error('No customer message to answer');
+  return out;
+}
+
 async function askClaude(phone, userText) {
-  const messages = [...getHistory(phone), { role: 'user', content: userText }];
+  const messages = buildMessages(getHistory(phone), userText);
   const response = await client.beta.messages.create({
     model: MODEL,
     max_tokens: 2000,
@@ -92,11 +112,16 @@ function generateReply({ from, text }) {
   return next;
 }
 
-// Error type and status only: never the request, so no message contents or keys reach the logs.
+// Error type, status and the API's own error message only: never the request,
+// so no message contents, keys or system prompt reach the logs.
 function errorSummary(e) {
-  if (e instanceof Anthropic.APIError) return `${e.constructor.name} status=${e.status ?? 'n/a'}`;
+  if (e instanceof Anthropic.APIError) {
+    const apiMessage = e.error?.error?.message;
+    const detail = typeof apiMessage === 'string' ? ` message="${apiMessage.slice(0, 300)}"` : '';
+    return `${e.constructor.name} status=${e.status ?? 'n/a'}${detail}`;
+  }
   if (e instanceof SyntaxError) return 'Could not parse Claude output';
   return e?.message ?? String(e);
 }
 
-module.exports = { generateReply };
+module.exports = { generateReply, buildMessages };
