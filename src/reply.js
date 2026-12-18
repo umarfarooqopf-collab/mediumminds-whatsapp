@@ -72,23 +72,41 @@ const isBusy = (e) => e.status === 429 || e.status === 503;
 // Bad key or bad request: every model would fail the same way, so stop.
 const isFatal = (e) => e.status === 400 || e.status === 401 || e.status === 403;
 
+const REPLY_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    reply: { type: 'STRING', description: 'The WhatsApp reply to send to the customer.' },
+    wants_human: { type: 'BOOLEAN', description: 'True if the customer asked to talk to a human.' },
+    transcript: { type: 'STRING', description: 'For a voice note: what the customer said, written out. Empty for text messages.' },
+    lead_info_given: {
+      type: 'BOOLEAN',
+      description: 'True if, anywhere in this conversation, the customer has given their name or described a service or project they need.',
+    },
+  },
+  required: ['reply', 'wants_human', 'transcript', 'lead_info_given'],
+  propertyOrdering: ['transcript', 'reply', 'wants_human', 'lead_info_given'],
+};
+
 /**
  * Main model, then one retry after 2 s if it was busy (429/503), then each fallback
  * model once. Timeouts, server errors and unusable output fall through to the next try.
+ *
+ * @param {{system: string, contents: object[], schema: object}} request
+ * @returns {Promise<object>} the model's JSON output, parsed
  */
-async function askGeminiWithFallbacks(contents) {
+async function askGeminiWithFallbacks(request) {
   const attempts = [MODEL, ...FALLBACK_MODELS];
   let lastError;
   for (let i = 0; i < attempts.length; i++) {
     try {
-      return await askGemini(attempts[i], contents);
+      return await askGemini(attempts[i], request);
     } catch (e) {
       lastError = e instanceof GeminiError ? e : new GeminiError('n/a', e.message);
       if (isFatal(lastError)) break;
       if (i === 0 && isBusy(lastError)) {
         await sleep(RETRY_DELAY_MS);
         try {
-          return await askGemini(MODEL, contents);
+          return await askGemini(MODEL, request);
         } catch (e2) {
           lastError = e2 instanceof GeminiError ? e2 : new GeminiError('n/a', e2.message);
           if (isFatal(lastError)) break;
@@ -99,7 +117,7 @@ async function askGeminiWithFallbacks(contents) {
   throw lastError;
 }
 
-async function askGemini(model, contents) {
+async function askGemini(model, { system, contents, schema }) {
   let res;
   try {
     res = await fetch(`${API}/${encodeURIComponent(model)}:generateContent`, {
@@ -107,22 +125,9 @@ async function askGemini(model, contents) {
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY ?? '' },
       signal: AbortSignal.timeout(TIMEOUT_MS),
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        systemInstruction: { parts: [{ text: system }] },
         contents,
-        generationConfig: {
-          maxOutputTokens: 4096,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: 'OBJECT',
-            properties: {
-              reply: { type: 'STRING', description: 'The WhatsApp reply to send to the customer.' },
-              wants_human: { type: 'BOOLEAN', description: 'True if the customer asked to talk to a human.' },
-              transcript: { type: 'STRING', description: 'For a voice note: what the customer said, written out. Empty for text messages.' },
-            },
-            required: ['reply', 'wants_human', 'transcript'],
-            propertyOrdering: ['transcript', 'reply', 'wants_human'],
-          },
-        },
+        generationConfig: { maxOutputTokens: 4096, responseMimeType: 'application/json', responseSchema: schema },
       }),
     });
   } catch (e) {
@@ -138,18 +143,29 @@ async function askGemini(model, contents) {
     throw new GeminiError(res.status, `finishReason ${candidate.finishReason}`);
   }
   const text = (candidate?.content?.parts ?? []).filter((p) => !p.thought && p.text).map((p) => p.text).join('');
-  let out;
   try {
-    out = JSON.parse(text);
+    const out = JSON.parse(text);
+    if (!out || typeof out !== 'object') throw new Error();
+    return out;
   } catch {
     throw new GeminiError(res.status, 'could not parse model output');
   }
-  if (typeof out.reply !== 'string' || !out.reply.trim()) throw new GeminiError(res.status, 'empty reply');
+}
+
+async function askForReply(contents) {
+  const out = await askGeminiWithFallbacks({ system: SYSTEM_PROMPT, contents, schema: REPLY_SCHEMA });
+  if (typeof out.reply !== 'string' || !out.reply.trim()) throw new GeminiError('n/a', 'empty reply');
   return {
     reply: out.reply.trim(),
     wantsHuman: out.wants_human === true,
     transcript: typeof out.transcript === 'string' ? out.transcript.trim() : '',
+    leadInfoGiven: out.lead_info_given === true,
   };
+}
+
+/** A copy of the customer's stored text history (oldest first). */
+function getConversation(phone) {
+  return (histories.get(phone) ?? []).map((m) => ({ ...m }));
 }
 
 /**
@@ -159,7 +175,8 @@ async function askGemini(model, contents) {
  * @param {string} input.from  customer's WhatsApp number (wa_id)
  * @param {string} [input.text]  what they wrote
  * @param {{buffer: Buffer, mimeType: string}} [input.audio]  their voice note, sent to Gemini as audio
- * @returns {Promise<string|null>} the reply text, or null if the AI call failed (send nothing)
+ * @returns {Promise<{reply: string, leadInfoGiven: boolean}|null>} the reply, or null if the
+ *   AI call failed (send nothing). leadInfoGiven: the customer has given a name or described a need.
  */
 function generateReply({ from, text, audio }) {
   const run = async () => {
@@ -168,12 +185,12 @@ function generateReply({ from, text, audio }) {
         ? [{ inlineData: { mimeType: audio.mimeType.split(';')[0].trim() || 'audio/ogg', data: audio.buffer.toString('base64') } }]
         : [{ text: (text ?? '').trim() }];
       const contents = buildContents(getHistory(from), parts);
-      const { reply, wantsHuman, transcript } = await askGeminiWithFallbacks(contents);
+      const { reply, wantsHuman, transcript, leadInfoGiven } = await askForReply(contents);
       // History keeps text only: a voice note is stored as its transcript.
       const userText = audio ? transcript || '[voice note]' : text.trim();
       remember(from, userText, reply);
       if (wantsHuman) console.log(`HUMAN HANDOFF requested by customer ${from}`);
-      return reply;
+      return { reply, leadInfoGiven };
     } catch (e) {
       // Every model failed. Status and the API's error message only: never message contents or keys.
       const status = e instanceof GeminiError ? e.status : 'n/a';
@@ -187,4 +204,4 @@ function generateReply({ from, text, audio }) {
   return next;
 }
 
-module.exports = { generateReply, buildContents };
+module.exports = { generateReply, buildContents, askGeminiWithFallbacks, getConversation, GeminiError };

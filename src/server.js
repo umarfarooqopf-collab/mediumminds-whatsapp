@@ -1,6 +1,7 @@
 const express = require('express');
 const { isValidSignature, sendText, downloadMedia } = require('./whatsapp');
 const { generateReply } = require('./reply');
+const { captureLead } = require('./leads');
 
 const app = express();
 
@@ -55,10 +56,10 @@ const ASK_TO_WRITE =
 
 async function handleMessage(msg) {
   const from = msg.from;
-  let reply;
+  let result;
 
   if (msg.type === 'text') {
-    reply = await generateReply({ from, text: msg.text.body });
+    result = await generateReply({ from, text: msg.text.body });
   } else if (msg.type === 'audio' && msg.audio?.voice) {
     // Voice note in -> sent to Gemini as audio -> text reply out.
     let audio;
@@ -69,13 +70,17 @@ async function handleMessage(msg) {
       await sendText(from, ASK_TO_WRITE);
       return;
     }
-    reply = await generateReply({ from, audio });
+    result = await generateReply({ from, audio });
   } else {
     return; // Other message types (images, stickers, forwarded audio, ...) are ignored.
   }
 
   // null means the AI call failed or was rate limited: send nothing (the error is logged).
-  if (reply) await sendText(from, reply);
+  if (!result) return;
+  await sendText(from, result.reply);
+
+  // After the reply is sent, in the background: never delays or blocks replies.
+  if (result.leadInfoGiven) captureLead(from);
 }
 
 const port = Number(process.env.PORT) || 3000;
