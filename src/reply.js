@@ -1,20 +1,102 @@
+const Anthropic = require('@anthropic-ai/sdk');
+const { SYSTEM_PROMPT } = require('./systemPrompt');
+
+const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
+const HISTORY_LIMIT = 10; // messages kept per customer (user + assistant)
+const MAX_CUSTOMERS = 5000; // in-memory cap; oldest conversation is dropped first
+
+const client = new Anthropic(); // reads ANTHROPIC_API_KEY
+
+const FALLBACK_REPLY =
+  'Sorry, something went wrong on our side. Please try again in a moment, or contact us at info@mediumminds.com / +92 313 9833396.';
+
+// phone number -> [{ role, content }], oldest first. Lost on restart.
+const histories = new Map();
+// phone number -> promise chain, so one customer's messages are answered in order.
+const queues = new Map();
+
+function getHistory(phone) {
+  const h = histories.get(phone) ?? [];
+  histories.delete(phone); // re-insert below so Map order = least recently active first
+  histories.set(phone, h);
+  if (histories.size > MAX_CUSTOMERS) histories.delete(histories.keys().next().value);
+  return h;
+}
+
+function remember(phone, userText, replyText) {
+  const h = getHistory(phone);
+  h.push({ role: 'user', content: userText }, { role: 'assistant', content: replyText });
+  while (h.length > HISTORY_LIMIT) h.shift(); // pairs are removed together, so h always starts with a user turn
+}
+
+async function askClaude(phone, userText) {
+  const messages = [...getHistory(phone), { role: 'user', content: userText }];
+  const response = await client.beta.messages.create({
+    model: MODEL,
+    max_tokens: 2000,
+    system: SYSTEM_PROMPT,
+    cache_control: { type: 'ephemeral' },
+    output_config: {
+      effort: 'low',
+      format: {
+        type: 'json_schema',
+        schema: {
+          type: 'object',
+          properties: {
+            reply: { type: 'string', description: 'The WhatsApp reply to send to the customer.' },
+            wants_human: { type: 'boolean', description: 'True if the customer asked to talk to a human.' },
+          },
+          required: ['reply', 'wants_human'],
+          additionalProperties: false,
+        },
+      },
+    },
+    // If Claude Sonnet 5.5 declines a request, the API retries it on a fallback model.
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: 'default',
+    messages,
+  });
+
+  if (response.stop_reason === 'refusal' || response.stop_reason === 'max_tokens') {
+    throw new Error(`Claude stopped: ${response.stop_reason}`);
+  }
+  const text = response.content.find((b) => b.type === 'text')?.text;
+  const out = JSON.parse(text);
+  if (typeof out.reply !== 'string' || !out.reply.trim()) throw new Error('Claude returned an empty reply');
+  return { reply: out.reply.trim(), wantsHuman: out.wants_human === true };
+}
+
 /**
- * The bot's brain. Put AI here later.
+ * The bot's brain: answers one customer message with an AI reply.
  *
  * @param {object} input
- * @param {string} input.from      sender's WhatsApp number (wa_id)
- * @param {"text"|"voice"} input.kind  what the user sent
- * @param {string} [input.text]    message text (for kind "text")
- * @param {string} [input.mediaId] WhatsApp media id of the voice note (for kind "voice")
- * @returns {Promise<string>} the reply text. For a voice note it is spoken back as audio.
+ * @param {string} input.from  customer's WhatsApp number (wa_id)
+ * @param {string} input.text  what they wrote, or the transcript of their voice note
+ * @returns {Promise<string>} the reply text
  */
-async function generateReply({ kind, text }) {
-  // Placeholder replies. Swap for an AI call later. For a voice note,
-  // download the audio by mediaId and transcribe it first.
-  if (kind === 'voice') {
-    return 'Thanks for your voice note! This is a placeholder reply from the MediumMinds bot.';
-  }
-  return `You said: "${text}". This is a placeholder reply from the MediumMinds bot.`;
+function generateReply({ from, text }) {
+  const run = async () => {
+    try {
+      const { reply, wantsHuman } = await askClaude(from, text);
+      remember(from, text, reply);
+      if (wantsHuman) console.log(`HUMAN HANDOFF requested by customer ${from}`);
+      return reply;
+    } catch (e) {
+      console.error('AI reply failed:', errorSummary(e));
+      return FALLBACK_REPLY;
+    }
+  };
+  const next = (queues.get(from) ?? Promise.resolve()).then(run);
+  queues.set(from, next);
+  next.finally(() => { if (queues.get(from) === next) queues.delete(from); });
+  return next;
+}
+
+// Error type and status only: never the request, so no message contents or keys reach the logs.
+function errorSummary(e) {
+  if (e instanceof Anthropic.APIError) return `${e.constructor.name} status=${e.status ?? 'n/a'}`;
+  if (e instanceof SyntaxError) return 'Could not parse Claude output';
+  return e?.message ?? String(e);
 }
 
 module.exports = { generateReply };

@@ -1,6 +1,6 @@
 const express = require('express');
-const { isValidSignature, sendText, uploadVoice, sendAudio } = require('./whatsapp');
-const { speechToOggOpus } = require('./tts');
+const { isValidSignature, sendText, downloadMedia, uploadVoice, sendAudio } = require('./whatsapp');
+const { transcribe, speechToOggOpus } = require('./tts');
 const { generateReply } = require('./reply');
 
 const app = express();
@@ -26,7 +26,7 @@ app.post('/api/whatsapp/webhook', (req, res) => {
   }
   // Acknowledge at once; Meta retries if it doesn't get 200 quickly.
   res.sendStatus(200);
-  setImmediate(() => handleWebhook(req.body).catch((e) => console.error('Webhook handling failed:', e)));
+  setImmediate(() => handleWebhook(req.body).catch((e) => console.error('Webhook handling failed:', e.message)));
 });
 
 // Meta re-delivers on retries; skip message ids we've already handled.
@@ -44,35 +44,51 @@ async function handleWebhook(body) {
     for (const change of entry.changes ?? []) {
       for (const msg of change.value?.messages ?? []) {
         if (!firstTime(msg.id)) continue;
-        await handleMessage(msg).catch((e) => console.error(`Message ${msg.id} failed:`, e));
+        await handleMessage(msg).catch((e) => console.error(`Message ${msg.id} failed:`, e.message));
       }
     }
   }
 }
 
+const ASK_TO_WRITE =
+  "Sorry, we couldn't understand your voice note. Please type your question and we'll reply right away.\n\n" +
+  'Maazrat, hum aap ka voice note samajh nahi sake. Meharbani karke apna sawal likh kar bhej dein.';
+
 async function handleMessage(msg) {
   const from = msg.from;
 
+  // Text in -> text out.
   if (msg.type === 'text') {
-    const reply = await generateReply({ from, kind: 'text', text: msg.text.body });
+    const reply = await generateReply({ from, text: msg.text.body });
     await sendText(from, reply);
     return;
   }
 
+  // Voice note in -> transcribe -> AI reply -> voice note out.
   if (msg.type === 'audio' && msg.audio?.voice) {
-    const reply = await generateReply({ from, kind: 'voice', mediaId: msg.audio.id });
+    let transcript = '';
+    try {
+      const { buffer, mimeType } = await downloadMedia(msg.audio.id);
+      transcript = await transcribe(buffer, mimeType);
+    } catch (e) {
+      console.error('Voice note transcription failed:', e.message);
+    }
+    if (!transcript) {
+      await sendText(from, ASK_TO_WRITE);
+      return;
+    }
+
+    const reply = await generateReply({ from, text: transcript });
     try {
       const ogg = await speechToOggOpus(reply);
       const mediaId = await uploadVoice(ogg);
       await sendAudio(from, mediaId);
     } catch (e) {
-      console.error('Voice reply failed, sending text instead:', e);
+      console.error('Voice reply failed, sending text instead:', e.message);
       await sendText(from, reply);
     }
-    return;
   }
-
-  console.log(`Ignoring message type "${msg.type}" from ${from}`);
+  // Other message types (images, stickers, forwarded audio, ...) are ignored.
 }
 
 const port = Number(process.env.PORT) || 3000;

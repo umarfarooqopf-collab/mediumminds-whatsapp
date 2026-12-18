@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 
 const GRAPH = 'https://graph.facebook.com/v21.0';
+const auth = () => ({ Authorization: `Bearer ${process.env.WA_TOKEN}` });
 
 /** True if X-Hub-Signature-256 matches HMAC-SHA256(rawBody, WA_APP_SECRET). */
 function isValidSignature(rawBody, header) {
@@ -13,14 +14,20 @@ function isValidSignature(rawBody, header) {
   return given.length === expected.length && crypto.timingSafeEqual(given, expected);
 }
 
+async function graphError(res, what) {
+  // Only Meta's error code and status: no message contents or tokens.
+  const body = await res.json().catch(() => ({}));
+  const e = body?.error ?? {};
+  return new Error(`Graph ${what} failed: ${res.status} code=${e.code ?? '?'} ${e.type ?? ''}`.trim());
+}
+
 async function graph(path, options) {
   const res = await fetch(`${GRAPH}/${process.env.WA_PHONE_NUMBER_ID}${path}`, {
     ...options,
-    headers: { Authorization: `Bearer ${process.env.WA_TOKEN}`, ...options.headers },
+    headers: { ...auth(), ...options.headers },
   });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(`Graph ${path} ${res.status}: ${JSON.stringify(body)}`);
-  return body;
+  if (!res.ok) throw await graphError(res, path);
+  return res.json();
 }
 
 function sendMessage(payload) {
@@ -33,6 +40,16 @@ function sendMessage(payload) {
 
 function sendText(to, text) {
   return sendMessage({ to, type: 'text', text: { body: text } });
+}
+
+/** Download a customer's media: look up its URL by media id, then fetch it with the token. */
+async function downloadMedia(mediaId) {
+  const meta = await fetch(`${GRAPH}/${mediaId}`, { headers: auth() });
+  if (!meta.ok) throw await graphError(meta, 'media lookup');
+  const { url, mime_type } = await meta.json();
+  const file = await fetch(url, { headers: auth() });
+  if (!file.ok) throw new Error(`Media download failed: ${file.status}`);
+  return { buffer: Buffer.from(await file.arrayBuffer()), mimeType: mime_type || 'audio/ogg' };
 }
 
 /** Upload OGG/Opus bytes to /media; returns the media id. */
@@ -49,4 +66,4 @@ function sendAudio(to, mediaId) {
   return sendMessage({ to, type: 'audio', audio: { id: mediaId } });
 }
 
-module.exports = { isValidSignature, sendText, uploadVoice, sendAudio };
+module.exports = { isValidSignature, sendText, downloadMedia, uploadVoice, sendAudio };
