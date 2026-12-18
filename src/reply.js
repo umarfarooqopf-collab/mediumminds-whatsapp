@@ -1,10 +1,16 @@
 const { SYSTEM_PROMPT } = require('./systemPrompt');
 
 const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+// Tried in order, once each, after the main model has failed.
+const FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS ?? 'gemini-2.5-flash-lite,gemini-3.1-flash-lite')
+  .split(',')
+  .map((m) => m.trim())
+  .filter((m) => m && m !== MODEL);
 const API = 'https://generativelanguage.googleapis.com/v1beta/models';
 const HISTORY_LIMIT = 10; // messages kept per customer (user + assistant)
 const MAX_CUSTOMERS = 5000; // in-memory cap; oldest conversation is dropped first
-const TIMEOUT_MS = 60_000;
+const TIMEOUT_MS = 15_000; // per request, so a stuck call falls through to the next try quickly
+const RETRY_DELAY_MS = 2_000;
 
 // phone number -> [{ role: 'user' | 'assistant', content: string }], oldest first. Lost on restart.
 const histories = new Map();
@@ -60,10 +66,43 @@ class GeminiError extends Error {
   }
 }
 
-async function askGemini(contents) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Busy or rate limited: worth one retry on the same model.
+const isBusy = (e) => e.status === 429 || e.status === 503;
+// Bad key or bad request: every model would fail the same way, so stop.
+const isFatal = (e) => e.status === 400 || e.status === 401 || e.status === 403;
+
+/**
+ * Main model, then one retry after 2 s if it was busy (429/503), then each fallback
+ * model once. Timeouts, server errors and unusable output fall through to the next try.
+ */
+async function askGeminiWithFallbacks(contents) {
+  const attempts = [MODEL, ...FALLBACK_MODELS];
+  let lastError;
+  for (let i = 0; i < attempts.length; i++) {
+    try {
+      return await askGemini(attempts[i], contents);
+    } catch (e) {
+      lastError = e instanceof GeminiError ? e : new GeminiError('n/a', e.message);
+      if (isFatal(lastError)) break;
+      if (i === 0 && isBusy(lastError)) {
+        await sleep(RETRY_DELAY_MS);
+        try {
+          return await askGemini(MODEL, contents);
+        } catch (e2) {
+          lastError = e2 instanceof GeminiError ? e2 : new GeminiError('n/a', e2.message);
+          if (isFatal(lastError)) break;
+        }
+      }
+    }
+  }
+  throw lastError;
+}
+
+async function askGemini(model, contents) {
   let res;
   try {
-    res = await fetch(`${API}/${encodeURIComponent(MODEL)}:generateContent`, {
+    res = await fetch(`${API}/${encodeURIComponent(model)}:generateContent`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY ?? '' },
       signal: AbortSignal.timeout(TIMEOUT_MS),
@@ -129,14 +168,14 @@ function generateReply({ from, text, audio }) {
         ? [{ inlineData: { mimeType: audio.mimeType.split(';')[0].trim() || 'audio/ogg', data: audio.buffer.toString('base64') } }]
         : [{ text: (text ?? '').trim() }];
       const contents = buildContents(getHistory(from), parts);
-      const { reply, wantsHuman, transcript } = await askGemini(contents);
+      const { reply, wantsHuman, transcript } = await askGeminiWithFallbacks(contents);
       // History keeps text only: a voice note is stored as its transcript.
       const userText = audio ? transcript || '[voice note]' : text.trim();
       remember(from, userText, reply);
       if (wantsHuman) console.log(`HUMAN HANDOFF requested by customer ${from}`);
       return reply;
     } catch (e) {
-      // Status and the API's error message only: never message contents or keys.
+      // Every model failed. Status and the API's error message only: never message contents or keys.
       const status = e instanceof GeminiError ? e.status : 'n/a';
       console.error(`AI reply failed: status=${status} message="${String(e.message).slice(0, 300)}"`);
       return null;
