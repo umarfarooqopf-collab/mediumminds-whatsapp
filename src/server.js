@@ -1,6 +1,5 @@
 const express = require('express');
-const { isValidSignature, sendText, downloadMedia, uploadVoice, sendAudio } = require('./whatsapp');
-const { transcribe, speechToOggOpus } = require('./tts');
+const { isValidSignature, sendText, downloadMedia } = require('./whatsapp');
 const { generateReply } = require('./reply');
 
 const app = express();
@@ -51,44 +50,32 @@ async function handleWebhook(body) {
 }
 
 const ASK_TO_WRITE =
-  "Sorry, we couldn't understand your voice note. Please type your question and we'll reply right away.\n\n" +
-  'Maazrat, hum aap ka voice note samajh nahi sake. Meharbani karke apna sawal likh kar bhej dein.';
+  "Sorry, we couldn't open your voice note. Please type your question and we'll reply right away.\n\n" +
+  'Maazrat, hum aap ka voice note khol nahi sake. Meharbani karke apna sawal likh kar bhej dein.';
 
 async function handleMessage(msg) {
   const from = msg.from;
+  let reply;
 
-  // Text in -> text out.
   if (msg.type === 'text') {
-    const reply = await generateReply({ from, text: msg.text.body });
-    await sendText(from, reply);
-    return;
-  }
-
-  // Voice note in -> transcribe -> AI reply -> voice note out.
-  if (msg.type === 'audio' && msg.audio?.voice) {
-    let transcript = '';
+    reply = await generateReply({ from, text: msg.text.body });
+  } else if (msg.type === 'audio' && msg.audio?.voice) {
+    // Voice note in -> sent to Gemini as audio -> text reply out.
+    let audio;
     try {
-      const { buffer, mimeType } = await downloadMedia(msg.audio.id);
-      transcript = await transcribe(buffer, mimeType);
+      audio = await downloadMedia(msg.audio.id);
     } catch (e) {
-      console.error('Voice note transcription failed:', e.message);
-    }
-    if (!transcript) {
+      console.error('Voice note download failed:', e.message);
       await sendText(from, ASK_TO_WRITE);
       return;
     }
-
-    const reply = await generateReply({ from, text: transcript });
-    try {
-      const ogg = await speechToOggOpus(reply);
-      const mediaId = await uploadVoice(ogg);
-      await sendAudio(from, mediaId);
-    } catch (e) {
-      console.error('Voice reply failed, sending text instead:', e.message);
-      await sendText(from, reply);
-    }
+    reply = await generateReply({ from, audio });
+  } else {
+    return; // Other message types (images, stickers, forwarded audio, ...) are ignored.
   }
-  // Other message types (images, stickers, forwarded audio, ...) are ignored.
+
+  // null means the AI call failed or was rate limited: send nothing (the error is logged).
+  if (reply) await sendText(from, reply);
 }
 
 const port = Number(process.env.PORT) || 3000;
